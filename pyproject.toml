@@ -1,0 +1,37 @@
+[project]
+name = "mcp-search"
+version = "0.1.0"
+description = "An MCP server exposing a SearXNG instance as a web_search tool"
+requires-python = ">=3.13"
+dependencies = [
+    "mcp==2.3.0",
+    "httpx==0.29.0",
+    "uvicorn==0.56.0",
+]
+
+[project.scripts]
+mcp-search = "mcp_search.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "anyio",
+    "ruff",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_search"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

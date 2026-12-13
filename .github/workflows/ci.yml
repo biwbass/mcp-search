@@ -1,0 +1,203 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# The runners are pods on two Raspberry Pis. A superseded run is not worth the
+# node time.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: registry.jordanthomas.site
+  IMAGE_NAME: mcp-search
+
+jobs:
+  check:
+    # The biwbass org scale set (homelab-infra apps/arc-runners-org).
+    runs-on: biwbass
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Lockfile and requirements.txt are current
+        run: |
+          uv lock --check
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/requirements.txt
+          diff -u requirements.txt /tmp/requirements.txt
+
+      - name: Lint
+        run: |
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check .
+
+      - name: Test
+        run: uv run --frozen pytest -q
+
+  image:
+    needs: check
+    # Only main publishes. A PR gets the checks above; it does not get to push
+    # a tag into the registry.
+    if: github.event_name != 'pull_request'
+    runs-on: biwbass
+    outputs:
+      tag: ${{ steps.tag.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve tag
+        id: tag
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Anonymous pull, authenticated push: see apps/registry/README.md in
+      # homelab-infra. The credentials are the zot htpasswd account, shared
+      # with this repo as org secrets.
+      - name: Log in to the registry
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          printf '%s' "$REGISTRY_PASSWORD" \
+            | docker login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin
+
+      # arm64 only, native on these runners: the server runs on the Pi
+      # workers (Dockerfile).
+      - name: Build and push (arm64)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.sha }}
+        run: |
+          docker build \
+            --platform linux/arm64 \
+            --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            .
+          docker push "$IMAGE"
+
+      - name: Clean up
+        if: always()
+        run: docker logout "$REGISTRY" || true
+
+      # No :latest and no branch tag on purpose: policy/workloads.rego in
+      # homelab-infra rejects both, and a floating tag would leave Argo with
+      # nothing to roll back to.
+      - name: Summary
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.sha }}
+        run: |
+          {
+            echo "### Pushed"
+            echo
+            echo '```'
+            echo "image: $IMAGE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Opens the image-tag bump in homelab-infra, as gpu-power and hailo-detect
+  # do. Skips until the bump App is configured here (homelab-infra#234).
+  release:
+    needs: image
+    if: needs.image.result == 'success' && vars.BUMP_APP_CLIENT_ID != ''
+    runs-on: biwbass
+
+    env:
+      INFRA_REPO: biwbass/homelab-infra
+      MANIFEST: apps/mcp-servers/manifests/web-search.yaml
+
+    steps:
+      - name: Mint an installation token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BUMP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BUMP_APP_PRIVATE_KEY }}
+          owner: biwbass
+          repositories: homelab-infra
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.INFRA_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: infra
+
+      - name: Rewrite the image tag
+        id: bump
+        working-directory: infra
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          prefix="${REGISTRY}/${IMAGE_NAME}:"
+          if [ ! -f "$MANIFEST" ]; then
+            echo "::notice::$MANIFEST does not exist yet -- nothing to bump."
+            exit 0
+          fi
+          # Anchored on the full image prefix and required to match exactly
+          # once: rewriting the wrong line is worse than failing.
+          matches="$(grep -c "image: ${prefix}" "$MANIFEST" || true)"
+          if [ "$matches" != "1" ]; then
+            echo "::error::expected exactly one 'image: ${prefix}...' line in $MANIFEST, found $matches"
+            exit 1
+          fi
+          sed -i "s|image: ${prefix}.*|image: ${prefix}${IMAGE_TAG}|" "$MANIFEST"
+          if git diff --quiet; then
+            echo "::notice::$MANIFEST already points at ${IMAGE_TAG}"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the bump branch
+        id: branch
+        if: steps.bump.outputs.changed
+        working-directory: infra
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          branch="bump/mcp-search-${IMAGE_TAG}"
+          git switch -c "$branch"
+          git commit -qam "Deploy mcp-search ${IMAGE_TAG}"
+          git push -q --force origin "$branch"
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      # github-script, because gh is not installed in the ARC runner image.
+      - name: Open the bump PR
+        if: steps.bump.outputs.changed
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.tag }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const [owner, repo] = process.env.INFRA_REPO.split("/");
+            const head = process.env.BRANCH;
+            const image = `${process.env.REGISTRY}/${process.env.IMAGE_NAME}:${process.env.IMAGE_TAG}`;
+            const open = await github.rest.pulls.list({ owner, repo, state: "open", head: `${owner}:${head}` });
+            let url = open.data[0]?.html_url;
+            if (!url) {
+              const created = await github.rest.pulls.create({
+                owner, repo, base: "main", head,
+                title: `Deploy mcp-search ${process.env.IMAGE_TAG}`,
+                body: [
+                  `Image built from \`${context.repo.owner}/${context.repo.repo}@${context.sha}\`:`,
+                  "",
+                  `\`${image}\``,
+                  "",
+                  "Opened by that repo's ci workflow.",
+                ].join("\n"),
+              });
+              url = created.data.html_url;
+            }
+            core.notice(url);
