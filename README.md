@@ -81,7 +81,7 @@ regenerate it (CI fails if it is stale):
 
 ```bash
 uv lock
-uv export --frozen --no-dev --no-emit-project --format requirements-txt -o requirements.txt
+uv export --frozen --no-dev --no-emit-project --no-header --format requirements-txt -o requirements.txt
 ```
 
 To try the image locally:

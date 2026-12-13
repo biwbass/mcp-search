@@ -32,7 +32,7 @@ jobs:
       - name: Lockfile and requirements.txt are current
         run: |
           uv lock --check
-          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/requirements.txt
+          uv export --frozen --no-dev --no-emit-project --no-header --format requirements-txt -o /tmp/requirements.txt
           diff -u requirements.txt /tmp/requirements.txt
 
       - name: Lint
