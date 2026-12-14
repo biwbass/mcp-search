@@ -40,17 +40,19 @@ tool error the model can read, not as a protocol error.
 
 ### fetch_page
 
-`fetch_page(url, max_chars=20000, start_index=0)`
+`fetch_page(url, max_chars=20000, start_index=0, render="auto")`
 
 | Argument | |
 |---|---|
 | `url` | an `http` or `https` URL on port 80 or 443 |
 | `max_chars` | how much text to return, 1 to 100000 |
 | `start_index` | where to start in the extracted text, for reading a long page in parts |
+| `render` | `auto`, `always` or `never`: whether to load the page in a headless browser (below) |
 
 It returns structured content: the final URL after redirects, the HTTP
 status, the content type, the page title, the text, `total_chars`, and
-`next_start_index` when there is more to read.
+`next_start_index` when there is more to read, `rendered`, and a
+`render_note` when rendering was wanted but not used.
 
 - **HTML** goes through [trafilatura](https://trafilatura.readthedocs.io),
   which keeps the main content (headings, paragraphs, lists, tables, links)
@@ -62,8 +64,25 @@ status, the content type, the page title, the text, `total_chars`, and
   often says why.
 
 The download stops at `FETCH_MAX_BYTES`, and `truncated_download` says so.
-JavaScript is not run, so pages that build themselves in the browser come
-back mostly empty.
+
+#### Rendering
+
+The plain fetch runs no JavaScript, so a page that builds itself in the
+browser comes back as little more than its menu. With `RENDER_URL` set, such
+a page is loaded again in a headless Chromium, through
+[browserless](https://github.com/browserless/browserless)'s `POST /content`,
+and the rendered HTML goes through the same extraction:
+
+- `auto` (the default) renders when the plain text is shorter than
+  `RENDER_BELOW_CHARS`, and keeps whichever version has more text.
+- `always` renders every HTML page. `never` doesn't render.
+- Only HTML is rendered, and always the final URL of the plain fetch, which
+  has passed the address check. What the page loads after that (scripts,
+  frames, its own redirects) is up to the renderer's own network policy.
+- Images, media, fonts and stylesheets are not downloaded. The browser waits
+  for the network to go quiet, up to 30 s, then takes what is there.
+- Rendering is best effort. If the renderer times out, fails or isn't
+  configured, the plain text comes back with a `render_note` saying why.
 
 **Only public addresses.** Every request, and every hop of a redirect
 (at most 5), is checked first: the scheme must be `http` or `https`, the port
@@ -97,6 +116,10 @@ Streamable HTTP, stateless, JSON responses, at `/mcp`. `/healthz` answers
 | `MCP_PATH` | `/mcp` | where the MCP endpoint is served |
 | `FETCH_TIMEOUT` | `20` | seconds, for each request of a fetch |
 | `FETCH_MAX_BYTES` | `5000000` | the most of a page that is downloaded |
+| `RENDER_URL` | | browserless's base URL. Empty turns rendering off |
+| `RENDER_TOKEN` | | browserless's `TOKEN`, sent as a bearer token |
+| `RENDER_TIMEOUT` | `90` | seconds for a whole render, including a renderer scaling up from zero |
+| `RENDER_BELOW_CHARS` | `400` | `auto` renders pages with less extracted text than this |
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | |
 
 Search queries and fetched URLs are not logged. A search logs only its
@@ -154,7 +177,12 @@ docker run --rm -p 127.0.0.1:8080:8080 --read-only \
   -e SEARXNG_URL=http://host.docker.internal:8888 mcp-search:dev
 ```
 
-For `fetch_page`, set `-e MCP_TOOLS=fetch_page` instead of `SEARXNG_URL`.
+For `fetch_page`, set `-e MCP_TOOLS=fetch_page` instead of `SEARXNG_URL`. To
+try rendering, run browserless beside it and point `RENDER_URL` at it:
+
+```bash
+docker run --rm -p 127.0.0.1:13000:3000 -e TOKEN="$RENDER_TOKEN" ghcr.io/browserless/chromium:v2.66.0
+```
 
 ## CI
 

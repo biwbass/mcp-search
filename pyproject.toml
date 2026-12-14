@@ -1,6 +1,6 @@
 [project]
 name = "mcp-search"
-version = "0.2.0"
+version = "0.3.0"
 description = "An MCP server with web_search (over SearXNG) and fetch_page tools"
 requires-python = ">=3.13"
 dependencies = [

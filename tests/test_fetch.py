@@ -247,3 +247,135 @@ def test_network_errors_are_tool_errors(web):
 def test_ipv6_public_hosts_are_allowed(client, web):
     web.routes["https://other.test/"] = httpx.Response(200, text="hi", headers={"content-type": "text/plain"})
     assert call(client, url="https://other.test/")["structuredContent"]["content"] == "hi"
+
+
+# --- rendering -------------------------------------------------------------
+
+SHELL = b"""<!doctype html><html><head><title>Quotes</title></head><body>
+<nav>Login</nav><div id="app">Loading...</div><script src="/app.js"></script></body></html>"""
+
+RENDERED = b"""<!doctype html><html><head><title>Quotes</title></head><body><nav>Login</nav>
+<main><h1>Quotes</h1>
+<p>The world as we have created it is a process of our thinking. It cannot be changed without changing
+our thinking. That line is the first of ten quotes that only appear after the page's script has run.</p>
+<p>It is our choices that show what we truly are, far more than our abilities. The second quote is here
+to make the rendered text clearly longer than the shell, which says nothing but Loading.</p>
+<p>There are only two ways to live your life. One is as though nothing is a miracle. The other is as
+though everything is a miracle. A third paragraph, for good measure, so extraction keeps the main text.</p>
+</main></body></html>"""
+
+RENDER_ENV = {"RENDER_URL": "http://render.test/", "RENDER_TOKEN": "r" * 32}
+
+
+def render_route(web, status=200, body=RENDERED):
+    web.routes["http://render.test/content"] = httpx.Response(
+        status, content=body, headers={"content-type": "text/html; charset=UTF-8"}
+    )
+
+
+def render_calls(web):
+    return [r for r in web.requests if r.url.host == "render.test"]
+
+
+@pytest.fixture
+def shell(web):
+    web.routes["https://public.test/app"] = httpx.Response(200, content=SHELL, headers={"content-type": "text/html"})
+    return web
+
+
+def test_auto_renders_a_page_that_comes_back_nearly_empty(shell):
+    render_route(shell)
+    with make_client(shell, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/app")["structuredContent"]
+    assert out["rendered"] is True
+    assert out["render_note"] is None
+    assert "only appear after the page's script has run" in out["content"]
+    (req,) = render_calls(shell)
+    assert req.method == "POST"
+    assert req.headers["authorization"] == "Bearer " + "r" * 32
+    sent = json.loads(req.content)
+    assert sent["url"] == "https://public.test/app"
+    assert sent["bestAttempt"] is True
+    assert "image" in sent["rejectResourceTypes"]
+
+
+def test_auto_leaves_a_full_page_alone(web):
+    render_route(web)
+    with make_client(web, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/raft")["structuredContent"]
+    assert out["rendered"] is False
+    assert render_calls(web) == []
+
+
+def test_always_renders_even_a_full_page(web):
+    render_route(web)
+    with make_client(web, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/raft", render="always")["structuredContent"]
+    assert out["rendered"] is True
+    assert len(render_calls(web)) == 1
+
+
+def test_never_skips_rendering(shell):
+    render_route(shell)
+    with make_client(shell, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/app", render="never")["structuredContent"]
+    assert out["rendered"] is False
+    assert out["render_note"] is None
+    assert render_calls(shell) == []
+
+
+def test_the_rendered_page_is_the_final_url_after_redirects(shell):
+    render_route(shell)
+    shell.routes["https://public.test/go"] = httpx.Response(302, headers={"location": "/app"})
+    with make_client(shell, **RENDER_ENV) as c:
+        call(c, url="https://public.test/go")
+    (req,) = render_calls(shell)
+    assert json.loads(req.content)["url"] == "https://public.test/app"
+
+
+def test_renderer_failure_returns_the_plain_text_with_a_note(shell):
+    render_route(shell, status=503)
+    with make_client(shell, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/app")["structuredContent"]
+    assert out["rendered"] is False
+    assert out["render_note"] == "the renderer answered HTTP 503"
+    assert "Loading" in out["content"]
+
+
+def test_renderer_unreachable_returns_the_plain_text_with_a_note(shell):
+    def web_then_boom(request):
+        if request.url.host == "render.test":
+            raise httpx.ConnectError("refused")
+        return shell(request)
+
+    cfg = Config.from_env(
+        {"MCP_BEARER_TOKEN": TOKEN, "MCP_ALLOWED_HOSTS": "testserver", "MCP_TOOLS": "fetch_page", **RENDER_ENV}
+    )
+    with TestClient(build_app(cfg, transport=httpx.MockTransport(web_then_boom), resolve=fake_resolve)) as c:
+        out = call(c, url="https://public.test/app")["structuredContent"]
+    assert out["rendered"] is False
+    assert "unreachable (ConnectError)" in out["render_note"]
+
+
+def test_rendering_off_says_so_when_it_would_have_helped(shell):
+    with make_client(shell) as c:
+        out = call(c, url="https://public.test/app")["structuredContent"]
+    assert out["rendered"] is False
+    assert out["render_note"] == "rendering is not configured on this server"
+
+
+def test_auto_keeps_the_plain_text_when_rendering_adds_nothing(shell):
+    render_route(shell, body=SHELL)
+    with make_client(shell, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/app")["structuredContent"]
+    assert out["rendered"] is False
+    assert "no more text" in out["render_note"]
+
+
+def test_non_html_is_never_rendered(web):
+    render_route(web)
+    web.routes["https://public.test/t"] = httpx.Response(200, text="hi", headers={"content-type": "text/plain"})
+    with make_client(web, **RENDER_ENV) as c:
+        out = call(c, url="https://public.test/t", render="always")["structuredContent"]
+    assert out["rendered"] is False
+    assert render_calls(web) == []
