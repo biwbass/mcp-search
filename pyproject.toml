@@ -1,12 +1,13 @@
 [project]
 name = "mcp-search"
-version = "0.1.0"
-description = "An MCP server exposing a SearXNG instance as a web_search tool"
+version = "0.2.0"
+description = "An MCP server with web_search (over SearXNG) and fetch_page tools"
 requires-python = ">=3.13"
 dependencies = [
     "mcp==2.3.0",
     "httpx==0.29.0",
     "uvicorn==0.56.0",
+    "trafilatura==2.4.0",
 ]
 
 [project.scripts]
