@@ -112,7 +112,9 @@ jobs:
 
     env:
       INFRA_REPO: biwbass/homelab-infra
-      MANIFEST: apps/mcp-servers/manifests/web-search.yaml
+      # Both deployments run this image: web-search serves web_search,
+      # web-fetch serves fetch_page.
+      MANIFESTS: apps/mcp-servers/manifests/web-search.yaml apps/mcp-servers/manifests/web-fetch.yaml
 
     steps:
       - name: Mint an installation token
@@ -137,20 +139,22 @@ jobs:
           IMAGE_TAG: ${{ needs.image.outputs.tag }}
         run: |
           prefix="${REGISTRY}/${IMAGE_NAME}:"
-          if [ ! -f "$MANIFEST" ]; then
-            echo "::notice::$MANIFEST does not exist yet -- nothing to bump."
-            exit 0
-          fi
-          # Anchored on the full image prefix and required to match exactly
-          # once: rewriting the wrong line is worse than failing.
-          matches="$(grep -c "image: ${prefix}" "$MANIFEST" || true)"
-          if [ "$matches" != "1" ]; then
-            echo "::error::expected exactly one 'image: ${prefix}...' line in $MANIFEST, found $matches"
-            exit 1
-          fi
-          sed -i "s|image: ${prefix}.*|image: ${prefix}${IMAGE_TAG}|" "$MANIFEST"
+          for manifest in $MANIFESTS; do
+            if [ ! -f "$manifest" ]; then
+              echo "::notice::$manifest does not exist yet -- skipping it."
+              continue
+            fi
+            # Anchored on the full image prefix and required to match exactly
+            # once: rewriting the wrong line is worse than failing.
+            matches="$(grep -c "image: ${prefix}" "$manifest" || true)"
+            if [ "$matches" != "1" ]; then
+              echo "::error::expected exactly one 'image: ${prefix}...' line in $manifest, found $matches"
+              exit 1
+            fi
+            sed -i "s|image: ${prefix}.*|image: ${prefix}${IMAGE_TAG}|" "$manifest"
+          done
           if git diff --quiet; then
-            echo "::notice::$MANIFEST already points at ${IMAGE_TAG}"
+            echo "::notice::the manifests already point at ${IMAGE_TAG}"
             exit 0
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
