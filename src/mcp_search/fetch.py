@@ -3,6 +3,13 @@
 The page is turned into markdown by trafilatura, which drops navigation,
 footers and ads, so the model gets the article rather than the chrome.
 
+Pages that build their content with JavaScript come back nearly empty from a
+plain fetch. When RENDER_URL is set, such pages are loaded again in a headless
+browser (browserless's /content API) and the rendered HTML is extracted
+instead: automatically when the plain text is short, or always when the caller
+asks. Rendering is best effort. If the renderer is unreachable, the plain
+result is returned with a note saying so.
+
 Only public addresses are fetched. Every hop of a redirect is checked: the
 host must resolve to global addresses only, on port 80 or 443. That is a
 second line of defence. The first is the pod's NetworkPolicy, which allows
@@ -19,6 +26,7 @@ import logging
 import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 import anyio.to_thread
@@ -29,7 +37,7 @@ from pydantic import BaseModel, Field
 
 log = logging.getLogger("mcp_search.fetch")
 
-USER_AGENT = "Mozilla/5.0 (compatible; mcp-fetch/0.2; +https://github.com/biwbass/mcp-search)"
+USER_AGENT = "Mozilla/5.0 (compatible; mcp-fetch/0.3; +https://github.com/biwbass/mcp-search)"
 MAX_REDIRECTS = 5
 ALLOWED_PORTS = {80, 443}
 DEFAULT_MAX_CHARS = 20_000
@@ -39,6 +47,12 @@ HTML_TYPES = {"text/html", "application/xhtml+xml"}
 # Returned as they are, decoded. Anything else (PDFs, images, archives) is
 # refused rather than handed to the model as bytes.
 TEXT_TYPES = {"application/json", "application/xml", "application/javascript", "application/x-yaml"}
+
+# Below this many characters of extracted text, "auto" renders the page.
+# A real article is longer; an app shell ("Loading…", a menu, a footer) is not.
+DEFAULT_RENDER_BELOW = 400
+
+Render = Literal["auto", "always", "never"]
 
 # host, port -> addresses. Injectable so the tests need no DNS.
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -53,6 +67,13 @@ async def system_resolve(host: str, port: int) -> list[str]:
 class FetchConfig:
     timeout: float = 20.0
     max_bytes: int = 5_000_000
+    # The renderer's base URL. Empty turns rendering off.
+    render_url: str = ""
+    render_token: str = ""
+    # The whole render, including a scale from zero while the interceptor
+    # holds the request.
+    render_timeout: float = 90.0
+    render_below: int = DEFAULT_RENDER_BELOW
 
 
 class FetchResponse(BaseModel):
@@ -68,6 +89,10 @@ class FetchResponse(BaseModel):
     )
     truncated_download: bool = Field(
         default=False, description="The page was larger than the download limit; only its start was read."
+    )
+    rendered: bool = Field(default=False, description="The text came from the page as a browser rendered it.")
+    render_note: str | None = Field(
+        default=None, description="Why rendering was wanted but not used, if it was; the plain text is returned then."
     )
 
 
@@ -136,6 +161,40 @@ def _extract_html(body: bytes, url: str) -> tuple[str | None, str]:
     return title, text
 
 
+async def render_html(
+    url: str, cfg: FetchConfig, transport: httpx.AsyncBaseTransport | None = None
+) -> tuple[bytes | None, str | None]:
+    """Loads url in the headless browser. Returns (html, None) or (None, why not).
+
+    url must already have passed check_url. What the page loads after that
+    (scripts, frames, its own redirects) is fenced by the renderer pod's
+    NetworkPolicy, which allows only public addresses.
+    """
+    goto_ms = int(max(5.0, min(30.0, cfg.render_timeout - 10)) * 1000)
+    body = {
+        "url": url,
+        # Wait until the network is quiet, but return what is there when the
+        # wait times out: some pages never stop polling.
+        "gotoOptions": {"waitUntil": "networkidle2", "timeout": goto_ms},
+        "bestAttempt": True,
+        # Text is all that is kept, so don't download what can't hold any.
+        "rejectResourceTypes": ["image", "media", "font", "stylesheet"],
+    }
+    headers = {"Authorization": f"Bearer {cfg.render_token}"} if cfg.render_token else {}
+    try:
+        async with httpx.AsyncClient(timeout=cfg.render_timeout, transport=transport) as client:
+            resp = await client.post(f"{cfg.render_url}/content", json=body, headers=headers)
+    except httpx.TimeoutException:
+        return None, "the renderer timed out"
+    except httpx.HTTPError as e:
+        log.warning("render failed: %s", type(e).__name__)
+        return None, f"the renderer is unreachable ({type(e).__name__})"
+    if resp.status_code != 200:
+        log.warning("renderer answered %s", resp.status_code)
+        return None, f"the renderer answered HTTP {resp.status_code}"
+    return resp.content[: cfg.max_bytes], None
+
+
 async def fetch_page(
     url: str,
     max_chars: int,
@@ -143,6 +202,7 @@ async def fetch_page(
     cfg: FetchConfig,
     resolve: Resolver = system_resolve,
     transport: httpx.AsyncBaseTransport | None = None,
+    render: Render = "auto",
 ) -> FetchResponse:
     url = url.strip()
     max_chars = max(1, min(max_chars, MAX_CHARS))
@@ -188,8 +248,23 @@ async def fetch_page(
         # The body of an error page is still worth showing: it often says
         # why (paywall, rate limit, not found).
         log.info("fetch_page status=%d type=%s", resp.status_code, media)
+    rendered, note = False, None
     if media in HTML_TYPES or (not media and body.lstrip()[:15].lower().startswith((b"<!doctype", b"<html"))):
-        title, text = await anyio.to_thread.run_sync(_extract_html, body, str(resp.url))
+        final_url = str(resp.url)
+        title, text = await anyio.to_thread.run_sync(_extract_html, body, final_url)
+        wanted = render == "always" or (render == "auto" and len(text) < cfg.render_below)
+        if wanted and not cfg.render_url:
+            note = "rendering is not configured on this server"
+        elif wanted:
+            # final_url passed check_url on the last hop above.
+            html, note = await render_html(final_url, cfg, transport)
+            if html is not None:
+                r_title, r_text = await anyio.to_thread.run_sync(_extract_html, html, final_url)
+                # "auto" keeps whichever has more text; "always" means always.
+                if render == "always" or len(r_text) > len(text):
+                    title, text, rendered = r_title or title, r_text, True
+                else:
+                    note = "the rendered page had no more text than the plain fetch"
     elif media.startswith("text/") or media in TEXT_TYPES or media.endswith(("+json", "+xml")):
         title, text = None, _decode(body, resp)
     else:
@@ -200,7 +275,14 @@ async def fetch_page(
         raise ToolError(f"start_index {start_index} is past the end ({total} characters)")
     part = text[start_index : start_index + max_chars]
     end = start_index + len(part)
-    log.info("fetch_page status=%d type=%s bytes=%d chars=%d", resp.status_code, media, len(body), total)
+    log.info(
+        "fetch_page status=%d type=%s bytes=%d chars=%d rendered=%s",
+        resp.status_code,
+        media,
+        len(body),
+        total,
+        rendered,
+    )
     return FetchResponse(
         url=str(resp.url),
         status=resp.status_code,
@@ -211,4 +293,6 @@ async def fetch_page(
         total_chars=total,
         next_start_index=end if end < total else None,
         truncated_download=truncated,
+        rendered=rendered,
+        render_note=note,
     )

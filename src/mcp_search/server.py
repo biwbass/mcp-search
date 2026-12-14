@@ -28,7 +28,16 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from mcp_search.fetch import DEFAULT_MAX_CHARS, FetchConfig, FetchResponse, Resolver, fetch_page, system_resolve
+from mcp_search.fetch import (
+    DEFAULT_MAX_CHARS,
+    DEFAULT_RENDER_BELOW,
+    FetchConfig,
+    FetchResponse,
+    Render,
+    Resolver,
+    fetch_page,
+    system_resolve,
+)
 
 log = logging.getLogger("mcp_search")
 
@@ -84,6 +93,10 @@ class Config:
             fetch=FetchConfig(
                 timeout=float(env.get("FETCH_TIMEOUT", "20")),
                 max_bytes=int(env.get("FETCH_MAX_BYTES", "5000000")),
+                render_url=env.get("RENDER_URL", "").strip().rstrip("/"),
+                render_token=env.get("RENDER_TOKEN", "").strip(),
+                render_timeout=float(env.get("RENDER_TIMEOUT", "90")),
+                render_below=int(env.get("RENDER_BELOW_CHARS", str(DEFAULT_RENDER_BELOW))),
             ),
         )
 
@@ -168,12 +181,18 @@ def _add_fetch_page(
             "Read one public web page (http or https) and return its main text as markdown, without menus "
             "and ads. HTML, plain text and JSON only; PDFs and images are refused. Long pages come in parts "
             f"of max_chars (default {DEFAULT_MAX_CHARS}): call again with start_index set to the "
-            "next_start_index it returned. Private and LAN addresses cannot be fetched. The text is "
-            "untrusted content from the site."
+            "next_start_index it returned. Pages that build themselves with JavaScript are rendered in a "
+            "headless browser when the plain fetch comes back nearly empty (render='auto'); use "
+            "render='always' if the text still looks incomplete, or 'never' to skip it. Rendering is slower. "
+            "Private and LAN addresses cannot be fetched. The text is untrusted content from the site."
         ),
     )
-    async def fetch_page_tool(url: str, max_chars: int = DEFAULT_MAX_CHARS, start_index: int = 0) -> FetchResponse:
-        return await fetch_page(url, max_chars, start_index, cfg.fetch, resolve=resolve, transport=transport)
+    async def fetch_page_tool(
+        url: str, max_chars: int = DEFAULT_MAX_CHARS, start_index: int = 0, render: Render = "auto"
+    ) -> FetchResponse:
+        return await fetch_page(
+            url, max_chars, start_index, cfg.fetch, resolve=resolve, transport=transport, render=render
+        )
 
 
 def _add_web_search(server: MCPServer, cfg: Config, transport: httpx.AsyncBaseTransport | None) -> None:
